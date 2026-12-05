@@ -1,3 +1,4 @@
+/* _retryExportAfterVerifyFailedMarker */
 // Sieve Shaker CFR - navigation + API
 document.addEventListener('wheel', function (e) { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 document.addEventListener('keydown', function (e) {
@@ -179,8 +180,19 @@ function resolveRecipeTimeSeconds(recipe) {
 
 function displayRoleLabel(role) {
     var r = String(role || '').trim();
-    if (String(r).toLowerCase() === 'supervisor') return 'Reviewer';
-    return r || '--';
+    if (!r) return '--';
+    var key = r.toLowerCase();
+    if (key === 'supervisor' || key === 'reviewer') return 'Reviewer';
+    if (key === 'admin') return 'Admin';
+    if (key === 'qa') return 'QA';
+    if (key === 'factory') return 'Factory';
+    if (key === 'user') return 'User';
+    if (key === 'operator') return 'Operator';
+    // Normalize ALL-CAPS custom profile-power names (e.g. ADMIN → Admin, REV → Rev)
+    if (r === r.toUpperCase() && /[A-Z]/.test(r) && r.length > 1) {
+        return r.charAt(0).toUpperCase() + r.slice(1).toLowerCase();
+    }
+    return r;
 }
 
 /** Approved-by line may contain "(supervisor)" from stored reports — show as Reviewer. */
@@ -566,19 +578,69 @@ function updateProfileFromCurrentUser(user) {
     if (!user) return;
     var name = user.name || user.username || '';
     var role = user.role || '';
+    var username = user.username || '';
     var nameEl = document.getElementById('profile-name-display');
-    if (nameEl) {
-        nameEl.textContent = name || '---';
-    }
+    if (nameEl) nameEl.textContent = name || '---';
+    var userIdEl = document.getElementById('profile-username-display');
+    if (userIdEl) userIdEl.textContent = username || '---';
     var roleEl = document.getElementById('profile-role-display');
     if (roleEl) {
-        roleEl.textContent = displayRoleLabel(role);
+        roleEl.textContent = (typeof displayRoleLabel === 'function')
+            ? displayRoleLabel(role)
+            : (role || '---');
     }
+    // Legacy form fields (if present in older markup)
     var fullNameInput = document.getElementById('profile-fullname');
-    if (fullNameInput && name) {
-        fullNameInput.value = name;
+    if (fullNameInput) fullNameInput.value = name || '';
+    var userIdInput = document.getElementById('profile-userid');
+    if (userIdInput) userIdInput.value = username || '';
+    var changeBtn = document.getElementById('btn-profile-change-password');
+    if (changeBtn) {
+        var memberId = user.id;
+        var roleLc = String(role || '').toLowerCase();
+        var uname = String(username || '').trim().toUpperCase();
+        var isFactory = (memberId === 0 || memberId === undefined || memberId === null)
+            || roleLc === 'factory'
+            || (typeof isFactoryLikeRole === 'function' && isFactoryLikeRole(roleLc, user));
+        changeBtn.style.display = isFactory ? 'none' : '';
+        changeBtn.disabled = !!isFactory;
     }
 }
+function openProfilePasswordChange() {
+    var user = (typeof window.currentUser !== 'undefined' && window.currentUser)
+        ? window.currentUser
+        : ((typeof currentUser !== 'undefined' && currentUser) ? currentUser : null);
+    if (!user) {
+        if (typeof showAppModal === 'function') showAppModal('No user logged in.', 'User Profile');
+        else if (typeof showModalCompat === 'function') showModalCompat('No user logged in.', 'User Profile');
+        return;
+    }
+    var memberId = user.id;
+    var role = String(user.role || '').toLowerCase();
+    var isFactory = (memberId === 0 || memberId === undefined || memberId === null)
+        || role === 'factory'
+        || (typeof isFactoryLikeRole === 'function' && isFactoryLikeRole(role, user));
+    if (isFactory) {
+        var msg = 'Factory password cannot be changed from Profile.';
+        if (typeof showAppModal === 'function') showAppModal(msg, 'User Profile');
+        else if (typeof showModalCompat === 'function') showModalCompat(msg, 'User Profile');
+        return;
+    }
+    if (typeof showProfilePasswordChangeScreen === 'function') {
+        showProfilePasswordChangeScreen(user.username || user.name || '');
+        return;
+    }
+    if (typeof openProfilePasswordReset === 'function' && openProfilePasswordReset !== openProfilePasswordChange) {
+        openProfilePasswordReset();
+        return;
+    }
+    if (typeof openProfilePasswordResetPage === 'function' && openProfilePasswordResetPage !== openProfilePasswordChange) {
+        openProfilePasswordResetPage();
+        return;
+    }
+}
+
+
 
 function apiRequest(path, options) {
     options = options || {};
@@ -3385,12 +3447,22 @@ function _delayMs(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
 
-function _biometricEnrollCaptureStep(username, step) {
+function _biometricEnrollCaptureStep(username, step, opts) {
+    opts = opts || {};
+    var body = { username: username, step: step };
+    if (opts.draftEnroll) body.draftEnroll = true;
+    // Enable-account flow: member is still disabled until enroll/skip commits.
+    if (opts.enableFlow || opts.enablePending) {
+        body.enableFlow = true;
+        body.enablePending = true;
+    }
     return apiRequest(API_BASE + '/api/biometric/enroll/capture', {
         method: 'POST',
-        body: { username: username, step: step }
+        body: body
     });
 }
+
+
 
 function enrollMemberBiometric() {
     if (!biometricEnabledSetting) {
@@ -3405,6 +3477,12 @@ function enrollMemberBiometric() {
     _biometricEnrollUsername = username;
     _biometricEnrollCancelled = false;
 
+    var hasCreateDraft = !!(window._pendingNewMemberDraft || (typeof _pendingNewMemberDraft !== 'undefined' && _pendingNewMemberDraft));
+    var useDraftEnroll = hasCreateDraft;
+    var enableFlow = !!(window._pendingEnableMemberDraft || (typeof _pendingEnableMemberDraft !== 'undefined' && _pendingEnableMemberDraft));
+    var captureOpts = { draftEnroll: useDraftEnroll, enableFlow: enableFlow };
+    var ensureMember = Promise.resolve(null);
+
     showBiometricEnrollUi({
         enrollMode: true,
         title: 'Register Fingerprint — Scan 1 of 2',
@@ -3415,7 +3493,7 @@ function enrollMemberBiometric() {
         scanning: true
     });
 
-    _biometricEnrollCaptureStep(username, 1).then(function (data) {
+    _biometricEnrollCaptureStep(username, 1, captureOpts).then(function (data) {
         if (_biometricEnrollCancelled) return;
         if (!data || !data.ok) {
             hideBiometricProgressOverlay();
@@ -3443,7 +3521,7 @@ function enrollMemberBiometric() {
             fingerState: 'scan',
             scanning: true
         });
-        return _biometricEnrollCaptureStep(username, 2);
+        return _biometricEnrollCaptureStep(username, 2, captureOpts);
     }).then(function (data) {
         if (_biometricEnrollCancelled) return;
         if (!data) return;
@@ -3919,14 +3997,35 @@ function showReportExportRetentionModal(reportsScheduled) {
     });
 }
 
-function _confirmReportExportAfterUsb(evt, titleText) {
+function _confirmReportExportAfterUsb(evt, titleText, retryReportIds) {
     var exportId = evt && evt.export_id ? evt.export_id : '';
+    var retryIds = Array.isArray(retryReportIds) ? retryReportIds.slice() : (window._pendingExportRetryIds || null);
     showReportExportVerifyModal().then(function (verified) {
         if (!verified) {
-            showAppModal(
-                'Export not verified. Check the USB pendrive and use Export Reports again when ready.\n\nNo data will be erased until you confirm a successful export.',
-                titleText
-            );
+            var failBody = { export_id: exportId, verified: false };
+            showLoadingOverlay(titleText || 'Export Reports', 'Recording failed export...', { cancellable: false });
+            apiRequest(API_BASE + '/api/reports/export/confirm', {
+                method: 'POST',
+                body: failBody
+            }).catch(function () { return null; }).then(function () {
+                hideLoadingOverlay();
+                if (retryIds && retryIds.length) {
+                    showAppModal(
+                        'Export failed. Exporting again...',
+                        titleText || 'Export Reports',
+                        function () {
+                            if (typeof _exportReportsWithFlow === 'function') {
+                                _exportReportsWithFlow(retryIds, { title: titleText || 'Export Reports' });
+                            }
+                        }
+                    );
+                } else {
+                    showAppModal(
+                        'Export failed. Check the USB pendrive and use Export Reports again when ready.\n\nNo data will be erased until you confirm a successful export.',
+                        titleText || 'Export Reports'
+                    );
+                }
+            });
             return;
         }
         if (!exportId) {
@@ -3975,6 +4074,7 @@ function _ensureExportApprovalToken() {
 
 function _exportReportsWithFlow(reportIds, opts) {
     var ids = (reportIds || []).map(function (x) { return parseInt(x, 10); }).filter(function (x) { return !isNaN(x) && x > 0; });
+    window._pendingExportRetryIds = ids.slice();
     if (!ids.length) {
         showAppModal('No reports selected to export.', 'Export');
         return Promise.resolve(null);
@@ -4125,7 +4225,7 @@ function _handleExportEvent(evt, titleText) {
         setTimeout(function () {
             hideLoadingOverlay();
             if (evt.ok && evt.export_id) {
-                _confirmReportExportAfterUsb(evt, titleText);
+                _confirmReportExportAfterUsb(evt, titleText, window._pendingExportRetryIds || null);
             } else if (evt.ok) {
                 showAppModal(_summariseExportResult(evt), titleText);
             } else {
@@ -4271,8 +4371,10 @@ function applyQuickRecipeModeToFields() {
 function startQuickTestRunFromParams() {
     var nameEl = document.getElementById('quick-product-name');
     var batchEl = document.getElementById('quick-batch-number');
+    var arEl = document.getElementById('quick-ar-number');
     var productName = nameEl && nameEl.value ? nameEl.value.trim() : '';
     var batchNumber = batchEl && batchEl.value ? batchEl.value.trim() : '';
+    var arNumber = arEl && arEl.value ? arEl.value.trim() : '';
     var speedEl = document.getElementById('quick-recipe-speed');
     var timeEl = document.getElementById('quick-recipe-time');
     var countEl = document.getElementById('quick-recipe-tablet-count');
@@ -4321,6 +4423,7 @@ function startQuickTestRunFromParams() {
         batchNumber: batchNumber,
         batchNumber1: batchNumber,
         batchNumber2: drumCount === 2 ? batchNumber : null,
+        arNumber: arNumber || '',
         speed: speed,
         timeSeconds: timeSeconds,
         timeMinutes: timeSeconds != null ? formatSecondsToMmSs(timeSeconds) : null,
@@ -4341,8 +4444,10 @@ function resetQuickTestFormAfterRunIfPending() {
     _quickTestRunPendingFormReset = false;
     var pn = document.getElementById('quick-product-name');
     var bn = document.getElementById('quick-batch-number');
+    var ar = document.getElementById('quick-ar-number');
     if (pn) pn.value = '';
     if (bn) bn.value = '';
+    if (ar) ar.value = '';
     window._quickStepTaps = null;
     window._quickStepCount = null;
     var qtot = document.getElementById('quick-custom-total-taps');
@@ -4519,26 +4624,23 @@ function exportFromSelection(type) {
         exportAuditTrails();
         return;
     }
-    if (currentReportFilter === 'unapproved') {
-        showAppModal('Unapproved reports cannot be exported. Approve them first, then export from Test or Validation reports.', 'Export Reports');
-        return;
-    }
-    var exportFilter = (currentReportFilter === 'test' || currentReportFilter === 'validation')
-        ? currentReportFilter
-        : (lastReportListFilter === 'unapproved' ? 'all' : (lastReportListFilter || 'all'));
+    // Reports card = every approved/aborted report (test + validation + calibration).
+    if (typeof currentReportFilter !== 'undefined') currentReportFilter = 'all';
+    if (typeof lastReportListFilter !== 'undefined') lastReportListFilter = 'all';
+    var exportFilter = 'all';
     showLoadingOverlay('Export Reports', 'Loading report list...', { cancellable: false });
     apiRequest(API_BASE + '/api/data/reports?filter=' + encodeURIComponent(exportFilter)).then(function (data) {
         var list = (data && data.reports) ? data.reports : [];
         var ids = list.map(function (r) { return r && r.id ? parseInt(r.id, 10) : null; }).filter(function (x) { return x; });
         hideLoadingOverlay();
         if (!ids.length) {
-            showAppModal('No reports available for export in the selected filter.', 'Export Reports');
+            showAppModal('No reports available for export.', 'Export Reports');
             return;
         }
-        showConfirmModal('Export ' + ids.length + ' report' + (ids.length === 1 ? '' : 's') + ' to USB (filter: ' + exportFilter + ')?', 'Export Reports')
+        showConfirmModal('Export ' + ids.length + ' report' + (ids.length === 1 ? '' : 's') + ' to USB (all report types)?', 'Export Reports')
             .then(function (ok) {
                 if (!ok) return;
-                _exportReportsWithFlow(ids, { title: 'Export Reports (' + exportFilter + ')' });
+                _exportReportsWithFlow(ids, { title: 'Export Reports' });
             });
     }).catch(function (err) {
         hideLoadingOverlay();
@@ -5726,6 +5828,8 @@ function disableUserGroup(id) {
     });
 }
 function applySelectedUserGroupToMemberForm() {
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+
     var sel = document.getElementById('add-member-user-group');
     var panel = document.getElementById('add-member-permissions-panel');
     if (!sel || !sel.value) {
@@ -5754,26 +5858,101 @@ function applySelectedUserGroupToMemberForm() {
         panel.setAttribute('aria-hidden', 'false');
     }
 }
+
+function _selectedUserGroupMeta() {
+    var sel = document.getElementById('add-member-user-group');
+    if (!sel || !String(sel.value || '').trim()) return null;
+    var g = (_userGroupsCache || []).find(function (x) { return String(x.id) === String(sel.value); });
+    if (!g) return null;
+    return {
+        id: g.id,
+        name: g.name || ('Group ' + g.id),
+        allow: (g.allow || []).slice(),
+        deny: (g.deny || []).slice()
+    };
+}
+
+function selectMemberUserGroup(groupId) {
+    var sel = document.getElementById('add-member-user-group');
+    if (sel) sel.value = String(groupId == null ? '' : groupId);
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+    if (typeof applySelectedUserGroupToMemberForm === 'function') applySelectedUserGroupToMemberForm();
+}
+
+function _syncUserGroupPowerButtonSelection() {
+    var sel = document.getElementById('add-member-user-group');
+    var grid = document.getElementById('add-member-user-group-buttons');
+    if (!grid) return;
+    var cur = sel ? String(sel.value || '') : '';
+    var buttons = grid.querySelectorAll('.profile-power-btn');
+    for (var i = 0; i < buttons.length; i++) {
+        var btn = buttons[i];
+        btn.classList.toggle('is-selected', String(btn.getAttribute('data-group-id') || '') === cur);
+    }
+}
+
+function _renderUserGroupPowerButtons(preferredId) {
+    var sel = document.getElementById('add-member-user-group');
+    var grid = document.getElementById('add-member-user-group-buttons');
+    if (!grid) return;
+    grid.innerHTML = '';
+    var groups = _userGroupsCache || [];
+    if (!groups.length) {
+        grid.innerHTML = '<div class="profile-power-empty">No active profile powers yet. Create one in Settings → Profile Powers.</div>';
+        if (sel) sel.value = '';
+        return;
+    }
+    groups.forEach(function (g) {
+        if (!g) return;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'profile-power-btn';
+        btn.setAttribute('data-group-id', String(g.id));
+        btn.textContent = g.name || ('Group ' + g.id);
+        btn.addEventListener('click', function () {
+            if (typeof selectMemberUserGroup === 'function') selectMemberUserGroup(g.id);
+        });
+        grid.appendChild(btn);
+    });
+    var pick = (preferredId != null && preferredId !== '') ? String(preferredId) : (sel ? String(sel.value || '') : '');
+    if (sel) sel.value = pick;
+    _syncUserGroupPowerButtonSelection();
+}
+
 function _loadUserGroupsIntoMemberForm(preferredId) {
     var sel = document.getElementById('add-member-user-group');
     if (!sel) return Promise.resolve();
     return apiRequest(API_BASE + '/api/data/user-groups?status=active', { method: 'GET' })
         .then(function (data) {
             _userGroupsCache = (data && data.groups && Array.isArray(data.groups)) ? data.groups : [];
-            sel.innerHTML = '<option value="">— Select profile power —</option>';
-            _userGroupsCache.forEach(function (g) {
-                var opt = document.createElement('option');
-                opt.value = String(g.id);
-                opt.textContent = g.name || ('Group ' + g.id);
-                sel.appendChild(opt);
-            });
+            var pick = '';
             if (preferredId != null && preferredId !== '') {
-                sel.value = String(preferredId);
+                pick = String(preferredId);
             } else if (typeof editingMemberId !== 'undefined' && editingMemberId != null) {
-                // leave blank until caller sets; do not restore stale create selection
-                sel.value = '';
+                pick = '';
             } else {
-                sel.value = '';
+                pick = '';
+            }
+            var grid = document.getElementById('add-member-user-group-buttons');
+            if (grid) {
+                if (sel.tagName === 'SELECT') {
+                    // replaced by hidden input in HTML; keep defensive path
+                }
+                sel.value = pick;
+                if (typeof _renderUserGroupPowerButtons === 'function') {
+                    _renderUserGroupPowerButtons(pick);
+                }
+            } else if (sel.tagName === 'SELECT') {
+                sel.innerHTML = '<option value="">— Select profile power —</option>';
+                _userGroupsCache.forEach(function (g) {
+                    var opt = document.createElement('option');
+                    opt.value = String(g.id);
+                    opt.textContent = g.name || ('Group ' + g.id);
+                    sel.appendChild(opt);
+                });
+                sel.value = pick;
+            } else {
+                sel.value = pick;
             }
             if (typeof applySelectedUserGroupToMemberForm === 'function') {
                 applySelectedUserGroupToMemberForm();
@@ -5781,6 +5960,7 @@ function _loadUserGroupsIntoMemberForm(preferredId) {
         })
         .catch(function () { /* non-fatal */ });
 }
+
 function discardPendingEnableMemberDraft() {
     _pendingEnableMemberDraft = null;
     window._pendingEnableMemberDraft = null;
@@ -6189,10 +6369,22 @@ function exportAuditTrails() {
                                 var exportId = res.export_id || '';
                                 showAuditExportVerifyModal().then(function (verified) {
                                     if (!verified) {
-                                        showAppModal(
-                                            'Export not verified. Check the USB pendrive and use Export Audit Trails again when ready.\n\nNo data will be erased until you confirm a successful export.',
-                                            titleText
-                                        );
+                                        showLoadingOverlay(titleText, 'Recording failed export...', { cancellable: false });
+                                        apiRequest(API_BASE + '/api/audit/export/confirm', {
+                                            method: 'POST',
+                                            body: { export_id: exportId, verified: false }
+                                        }).catch(function () { return null; }).then(function () {
+                                            hideLoadingOverlay();
+                                            showAppModal(
+                                                'Export failed. Exporting audit trails again...',
+                                                titleText,
+                                                function () {
+                                                    if (typeof exportAuditTrails === 'function') {
+                                                        exportAuditTrails();
+                                                    }
+                                                }
+                                            );
+                                        });
                                         return;
                                     }
                                     if (!exportId) {
@@ -6245,7 +6437,8 @@ function exportFilteredReports() {
         exportAuditTrails();
         return;
     }
-    var filter = (currentReportFilter === 'test' || currentReportFilter === 'validation') ? currentReportFilter : 'all';
+    // Always export all report types — do not inherit the Reports page type filter.
+    var filter = 'all';
     showLoadingOverlay('Export Reports', 'Loading report list...', { cancellable: false });
     apiRequest(API_BASE + '/api/data/reports?filter=' + encodeURIComponent(filter)).then(function (data) {
         var list = (data && data.reports) ? data.reports : [];
@@ -6257,11 +6450,11 @@ function exportFilteredReports() {
         }
         showConfirmModal(
             'Export ' + ids.length + ' report' + (ids.length === 1 ? '' : 's') +
-            ' to USB (filter: ' + filter + ')?',
+            ' to USB (all report types)?',
             'Export Reports'
         ).then(function (ok) {
             if (!ok) return;
-            _exportReportsWithFlow(ids, { title: 'Export Reports (' + filter + ')' });
+            _exportReportsWithFlow(ids, { title: 'Export Reports' });
         });
     }).catch(function (err) {
         hideLoadingOverlay();
@@ -6757,6 +6950,8 @@ function _populateLegacyReportPreview(preview) {
 
     setReportEl('report-product-name', recipe.productName || td.productName);
     setReportEl('report-batch-no', recipe.batchNumber || td.batchNumber || '--');
+    setReportEl('report-batch-number', recipe.batchNumber || td.batchNumber || '--');
+    setReportEl('report-ar-number', recipe.arNumber || td.arNumber || 'N/A');
 
     var startStr = formatReportDate(td.testStartTime || preview.createdAt);
     var endStr = formatReportDate(td.testEndTime || preview.completedAt || preview.createdAt);
@@ -7277,6 +7472,7 @@ function initTestRunPage(recipe) {
     _tr.testStartIso = null;
     _tr.batchNumber1 = _tr.recipe.batchNumber1 || _tr.recipe.batchNumber || '--';
     _tr.batchNumber2 = _tr.recipe.batchNumber2 || '--';
+    _tr.arNumber = (_tr.recipe.arNumber != null ? String(_tr.recipe.arNumber).trim() : '') || '';
     _tr.initialWeight1 = _tr.recipe.initialWeight1 != null ? Number(_tr.recipe.initialWeight1) : null;
     _tr.initialWeight2 = _tr.recipe.initialWeight2 != null ? Number(_tr.recipe.initialWeight2) : null;
     _tr.initialWeight = _tr.drumCount === 2
@@ -7311,6 +7507,10 @@ function initTestRunPage(recipe) {
     _trEl('tr-batch-number').textContent = _tr.drumCount === 2
         ? ('D1: ' + _tr.batchNumber1 + ' | D2: ' + _tr.batchNumber2)
         : _tr.batchNumber1;
+    var arWrap = document.getElementById('tr-ar-number-wrap');
+    var arEl = document.getElementById('tr-ar-number');
+    if (arEl) arEl.textContent = _tr.arNumber || 'N/A';
+    if (arWrap) arWrap.style.display = '';
     _trEl('tr-speed').textContent = _tr.rpm + ' RPM';
     var trTargetEl = _trEl('tr-target-rot');
     var trModeEl = _trEl('tr-mode');
@@ -8243,6 +8443,7 @@ function _trBuildCompletionReportPayload(opts) {
             recipe: recipe,
             productName: recipe.productName || recipe.name || '--',
             batchNumber: recipe.batchNumber || '--',
+            arNumber: recipe.arNumber || _tr.arNumber || '',
             drumCount: _tr.drumCount,
             batchNumber1: _tr.batchNumber1,
             batchNumber2: _tr.drumCount === 2 ? _tr.batchNumber2 : null,
@@ -8605,6 +8806,7 @@ function openBatchNumberModal() {
             step: 1,
             batchNumber1: '',
             batchNumber2: '',
+            arNumber: '',
             initialWeight1: null,
             initialWeight2: null
         };
@@ -8614,6 +8816,13 @@ function openBatchNumberModal() {
     var drumLabel = isSieveBatch ? '' : ((ctx && ctx.drumCount === 2) ? (' (Drum ' + ctx.step + ')') : ' (Drum 1)');
     if (titleEl) titleEl.textContent = 'Enter Batch Number' + drumLabel;
     if (labelEl) labelEl.textContent = 'Batch Number' + drumLabel;
+    var arWrap = document.getElementById('load-recipe-ar-wrap');
+    var arInput = document.getElementById('load-recipe-ar-input');
+    // Ask for AR once on first drum step only (run-level, not per drum).
+    if (arWrap) arWrap.style.display = (!ctx || ctx.step === 1) ? '' : 'none';
+    if (arInput && (!ctx || ctx.step === 1)) {
+        arInput.value = (ctx && ctx.arNumber) ? ctx.arNumber : '';
+    }
     if (overlay) overlay.style.display = 'flex';
     if (input) {
         if (ctx && ctx.step === 2) input.value = ctx.batchNumber2 || '';
@@ -8628,6 +8837,8 @@ function closeBatchNumberModal() {
     if (overlay) overlay.style.display = 'none';
     var input = document.getElementById('load-recipe-batch-input');
     if (input) input.value = '';
+    var arInput = document.getElementById('load-recipe-ar-input');
+    if (arInput) arInput.value = '';
     pendingRecipeToLoad = null;
     pendingRecipeLoadContext = null;
 }
@@ -8650,6 +8861,7 @@ function _finalizeRecipeLoad(recipe, ctx) {
     recipe.drumCount = drumCount;
     recipe.batchNumber1 = resolvedCtx.batchNumber1 || '--';
     recipe.initialWeight1 = resolvedCtx.initialWeight1;
+    recipe.arNumber = resolvedCtx.arNumber != null ? String(resolvedCtx.arNumber).trim() : '';
     if (drumCount === 2) {
         recipe.batchNumber2 = resolvedCtx.batchNumber2 || '--';
         recipe.initialWeight2 = resolvedCtx.initialWeight2;
@@ -8662,7 +8874,8 @@ function _finalizeRecipeLoad(recipe, ctx) {
         : recipe.batchNumber1;
     pendingRecipeLoadContext = null;
     pendingRecipeToLoad = null;
-    logAuditEvent('Loaded recipe', (recipe.productName || 'Recipe') + ', batch ' + (recipe.batchNumber || '--'), {
+    logAuditEvent('Loaded recipe', (recipe.productName || 'Recipe') + ', batch ' + (recipe.batchNumber || '--') +
+        (recipe.arNumber ? (', AR ' + recipe.arNumber) : ''), {
         eventType: 'lifecycle'
     });
     startTestRun(recipe);
@@ -8670,7 +8883,9 @@ function _finalizeRecipeLoad(recipe, ctx) {
 
 function confirmBatchNumberAndLoad() {
     var input = document.getElementById('load-recipe-batch-input');
+    var arInput = document.getElementById('load-recipe-ar-input');
     var batch = input ? input.value.trim() : '';
+    var arNumber = arInput ? String(arInput.value || '').trim() : '';
     if (!pendingRecipeToLoad) {
         closeBatchNumberModal();
         return;
@@ -8687,6 +8902,9 @@ function confirmBatchNumberAndLoad() {
     var recipe = Object.assign({}, pendingRecipeToLoad);
     var overlay = document.getElementById('batch-number-modal');
     if (overlay) overlay.style.display = 'none';
+    if (ctx.step === 1) {
+        ctx.arNumber = arNumber;
+    }
     var isSieveRecipe2 = !!(recipe && (recipe.numSieves != null || recipe.shakerMode));
     if (ctx.drumCount === 1) {
         ctx.batchNumber1 = batch;
@@ -10168,7 +10386,7 @@ function _setAddMemberPageMode(isEdit, isSelfEdit) {
     }
     if (pwdLabel) pwdLabel.textContent = isEdit ? 'New Password (optional)' : 'Password';
     if (confirmPwdLabel) confirmPwdLabel.textContent = isEdit ? 'Confirm New Password (optional)' : 'Confirm Password';
-    if (roleContainer) roleContainer.style.display = lockSelfAdminFields ? 'none' : '';
+    if (roleContainer) roleContainer.style.display = 'none';
     if (lockSelfAdminFields) {
         var panel = document.getElementById('add-member-permissions-panel');
         if (panel) {
@@ -10317,6 +10535,11 @@ function _clearAddMemberForm() {
     if (typeof selectRole === 'function') selectRole('User');
     _addMemberFeatureOverrides = { allow: [], deny: [] };
     _setAddMemberPageMode(false, false);
+
+    var gsel = document.getElementById('add-member-user-group');
+    if (gsel) gsel.value = '';
+    if (typeof _syncUserGroupPowerButtonSelection === 'function') _syncUserGroupPowerButtonSelection();
+    if (typeof applySelectedUserGroupToMemberForm === 'function') applySelectedUserGroupToMemberForm();
 }
 
 function openAddMember() {
@@ -11071,6 +11294,25 @@ function initKioskShellAfterLoad() {
     });
     if (typeof applyRecipeModeToFields === 'function') applyRecipeModeToFields();
     if (typeof applyQuickRecipeModeToFields === 'function') applyQuickRecipeModeToFields();
+}
+
+// --- procedure modal handlers ---
+var _procedureCallback = null;
+
+function closeProcedureModal() {
+    if (typeof _procedureCallback !== 'undefined') {
+        _procedureCallback = null;
+    } else {
+        window._procedureCallback = null;
+    }
+    var modal = document.getElementById('procedure-modal');
+    if (modal) modal.style.display = 'none';
+}
+
+function confirmProcedureModal() {
+    var cb = (typeof _procedureCallback !== 'undefined') ? _procedureCallback : window._procedureCallback;
+    if (typeof cb === 'function') cb();
+    closeProcedureModal();
 }
 
 document.addEventListener('DOMContentLoaded', function () {

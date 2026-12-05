@@ -1161,7 +1161,7 @@ def _append_validation_report_details(
             lines.extend(["", "REMARKS:", str(remarks), ""])
         else:
             lines.extend(["", "REMARKS", dash if dash else ""])
-            _append_two_column_pairs(lines, [("Remarks", _truncate_with_ellipsis(remarks, max(16, width - 20)))], width)
+            lines.append("Remarks: " + str(remarks))
             lines.append("")
 
 
@@ -1262,7 +1262,7 @@ def _append_test_report_details(lines: list, td: Dict[str, Any], report_data: Di
             lines.extend(["", "REMARKS:", str(remarks), ""])
         else:
             lines.extend(["", "REMARKS", dash if dash else ""])
-            _append_two_column_pairs(lines, [("Comments", _truncate_with_ellipsis(remarks, max(16, width - 20)))], width)
+            lines.append("Comments: " + str(remarks))
             lines.append("")
 
 
@@ -1707,6 +1707,9 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
             b2 = (td.get("batchNumber2") if isinstance(td, dict) else None) or recipe.get("batchNumber2")
             if b1 or b2:
                 batch_no = f"D1: {b1 or '--'}" + (f" | D2: {b2}" if b2 else "")
+        ar_no = recipe.get("arNumber") or (td.get("arNumber") if isinstance(td, dict) else None)
+        if ar_no in (None, ""):
+            ar_no = "N/A"
         operator = report_data.get("operatorName") or (td.get("operatorName") if isinstance(td, dict) else None) or "--"
         if thermal:
             info_lines = [
@@ -1715,6 +1718,7 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
                 f"Test No: {info['testNumber']}",
                 f"Product: {recipe.get('productName') or (td.get('productName') if isinstance(td, dict) else None) or 'N/A'}",
                 f"Batch: {batch_no}",
+                f"AR No: {ar_no}",
                 f"Operator: {operator}",
                 f"Test Type: {info['testType']}",
                 f"Test Method: {info['testMethod']}",
@@ -1736,6 +1740,7 @@ def _format_report_text(report_data: Dict[str, Any], width: int = A4_TEXT_WIDTH)
                 ("Test No", info["testNumber"]),
                 ("Product", recipe.get("productName") or (td.get("productName") if isinstance(td, dict) else None) or "N/A"),
                 ("Batch", batch_no),
+                ("AR No", ar_no),
                 ("Operator", operator),
                 ("Test Type", info["testType"]),
                 ("Test Method", info["testMethod"]),
@@ -2247,6 +2252,8 @@ def _append_sieve_shaker_recipe_lines(lines: list, recipe: Dict[str, Any], therm
     lines.append(f"Recipe Name: {name}")
     if batch not in (None, ""):
         lines.append(f"Batch No: {batch}")
+    ar_no = recipe.get("arNumber")
+    lines.append(f"AR No: {ar_no if ar_no not in (None, '') else 'N/A'}")
     lines.append(f"Vibration Mode: {_cell_str(recipe.get('shakerMode'))}")
     lines.append(f"Amplitude: {_fmt_amplitude_display(recipe.get('amplitude'))} mm")
     lines.append(f"Duration: {_sieve_recipe_duration_display(recipe)} (MM:SS)")
@@ -2289,6 +2296,8 @@ def _append_recipe_detail_lines(lines: list, recipe: Dict[str, Any], thermal: bo
     lines.append(f"Recipe Name: {name}")
     if batch not in (None, ""):
         lines.append(f"Batch No: {batch}")
+    ar_no = recipe.get("arNumber")
+    lines.append(f"AR No: {ar_no if ar_no not in (None, '') else 'N/A'}")
     lines.append(f"Mode: {_recipe_mode_label(recipe)}")
     lines.append(f"RPM: {_cell_str(rpm)}")
     if mode == "USP":

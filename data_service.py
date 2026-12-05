@@ -2087,6 +2087,22 @@ def stage_report_export_pending(
     _save_report_export_schedule(state)
 
 
+
+
+def reject_report_export_pending(export_id: str):
+    '''Operator reported USB copy unsuccessful: drop staged pending (no purge).'''
+    want = str(export_id or "").strip()
+    if not want:
+        return None
+    state = _load_report_export_schedule()
+    staged = state.get("staged") if isinstance(state.get("staged"), dict) else {}
+    if str(staged.get("export_id") or "").strip() != want:
+        return None
+    out = dict(staged)
+    state.pop("staged", None)
+    _save_report_export_schedule(state)
+    return out
+
 def confirm_report_export_verified(export_id: str) -> Optional[Dict[str, Any]]:
     """Operator confirmed USB export OK: schedule purge in 24h."""
     import time
